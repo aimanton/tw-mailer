@@ -11,6 +11,22 @@
 #include <termios.h>
 #include <unistd.h>
 
+enum Commands {
+  LOGIN,
+  SEND,
+  LIST,
+  READ,
+  DEL,
+  LIST_SENT,
+  READ_SENT,
+  DEL_SENT,
+  HELP,
+  QUIT
+};
+// all values of the enum, to iterate over them
+constexpr Commands ALL_COMMANDS[] = {LOGIN,     SEND,      LIST,     READ, DEL,
+                                     LIST_SENT, READ_SENT, DEL_SENT, HELP, QUIT};
+
 // HELPERS
 bool sendLine(int sock, const std::string& text);
 bool isValidUsername(const std::string& name);
@@ -24,19 +40,16 @@ constexpr size_t MAX_LINE = 8192;
 ReadResult readLine(int sock, std::string& pending, std::string& line);
 bool isValidMessageNumber(const std::string& number);
 bool askMessageNumber(std::string& out);
-bool handleRead(int sock, std::string& pending);
 // HANDLERS
+// command = the variant for received or for sent mails, e.g. READ or READ_SENT
+bool handleRead(int sock, std::string& pending, Commands command);
 bool handleLogin(int sock, std::string& pending);
 bool handleSend(int sock);
-bool handleList(int sock, std::string& pending);
-bool handleDel(int sock, std::string& pending);
+bool handleList(int sock, std::string& pending, Commands command);
+bool handleDel(int sock, std::string& pending, Commands command);
 void handleHelp();
 
 constexpr int BUF = 1024;
-
-enum Commands { LOGIN, SEND, LIST, READ, DEL, HELP, QUIT };
-// all values of the enum, to iterate over them
-constexpr Commands ALL_COMMANDS[] = {LOGIN, SEND, LIST, READ, DEL, HELP, QUIT};
 
 std::string commandToString(Commands command);
 std::string commandToString(Commands command) {
@@ -51,6 +64,12 @@ std::string commandToString(Commands command) {
     return "READ";
   case DEL:
     return "DEL";
+  case LIST_SENT:
+    return "LIST SENT";
+  case READ_SENT:
+    return "READ SENT";
+  case DEL_SENT:
+    return "DEL SENT";
   case HELP:
     return "HELP";
   case QUIT:
@@ -73,6 +92,12 @@ std::string commandDescription(Commands command) {
     return "show one mail: number from LIST";
   case DEL:
     return "delete one mail: number from LIST";
+  case LIST_SENT:
+    return "show all sent mails: number, subject";
+  case READ_SENT:
+    return "show one sent mail: number from LIST SENT";
+  case DEL_SENT:
+    return "delete own copy of a sent mail: number from LIST SENT";
   case HELP:
     return "show this overview";
   case QUIT:
@@ -182,14 +207,23 @@ int main(int argc, char** argv) {
         if (!handleSend(create_socket))
           break;
       } else if (command == commandToString(LIST)) {
-        if (!handleList(create_socket, pending))
+        if (!handleList(create_socket, pending, LIST))
           break;
       } else if (command == commandToString(READ)) {
-        if (!handleRead(create_socket, pending))
+        if (!handleRead(create_socket, pending, READ))
           break;
 
       } else if (command == commandToString(DEL)) {
-        if (!handleDel(create_socket, pending))
+        if (!handleDel(create_socket, pending, DEL))
+          break;
+      } else if (command == commandToString(LIST_SENT)) {
+        if (!handleList(create_socket, pending, LIST_SENT))
+          break;
+      } else if (command == commandToString(READ_SENT)) {
+        if (!handleRead(create_socket, pending, READ_SENT))
+          break;
+      } else if (command == commandToString(DEL_SENT)) {
+        if (!handleDel(create_socket, pending, DEL_SENT))
           break;
       } else if (command == commandToString(HELP)) {
         handleHelp();
@@ -395,10 +429,10 @@ bool askMessageNumber(std::string& out) {
   }
 }
 
-bool handleRead(int sock, std::string& pending) {
+bool handleRead(int sock, std::string& pending, Commands command) {
   std::string messageNumber, line;
 
-  if (!sendLine(sock, commandToString(READ)))
+  if (!sendLine(sock, commandToString(command)))
     return false;
   if (!askMessageNumber(messageNumber) || !sendLine(sock, messageNumber))
     return false;
@@ -428,10 +462,10 @@ bool handleRead(int sock, std::string& pending) {
   return true;
 }
 
-bool handleList(int sock, std::string& pending) {
+bool handleList(int sock, std::string& pending, Commands command) {
   std::string line;
 
-  if (!sendLine(sock, commandToString(LIST)))
+  if (!sendLine(sock, commandToString(command)))
     return false;
 
   // first line of the answer: number of subjects that follow
@@ -457,10 +491,10 @@ bool handleList(int sock, std::string& pending) {
   return true;
 }
 
-bool handleDel(int sock, std::string& pending) {
+bool handleDel(int sock, std::string& pending, Commands command) {
   std::string messageNumber, line;
 
-  if (!sendLine(sock, commandToString(DEL)))
+  if (!sendLine(sock, commandToString(command)))
     return false;
   if (!askMessageNumber(messageNumber) || !sendLine(sock, messageNumber))
     return false;
@@ -479,7 +513,7 @@ void handleHelp() {
   for (Commands command : ALL_COMMANDS) {
     if (command == LOGIN)
       continue; // happens automatically after connecting
-    std::cout << "  " << std::left << std::setw(6) << commandToString(command)
+    std::cout << "  " << std::left << std::setw(11) << commandToString(command)
               << commandDescription(command) << "\n";
   }
 }

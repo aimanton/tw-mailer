@@ -59,7 +59,18 @@ std::shared_mutex mailboxMutex;
 enum ReadResult { LINE_OK, LINE_CLOSED, LINE_ERROR };
 
 // all commands of the protocol; UNKNOWN = the line is none of them
-enum class Command { LOGIN, SEND, READ, LIST, DEL, QUIT, UNKNOWN };
+enum class Command {
+  LOGIN,
+  SEND,
+  READ,
+  LIST,
+  DEL,
+  READ_SENT,
+  LIST_SENT,
+  DEL_SENT,
+  QUIT,
+  UNKNOWN
+};
 
 ///////////////////////////////////////////////////////////////////////////////
 /// SOCKET HELPERS
@@ -101,9 +112,12 @@ bool rejectFailedLogin(int sock, const std::string& clientIp,
 bool handleLogin(int sock, const std::string& clientIp, std::string& pending,
                  std::string& username);
 bool handleSend(int sock, std::string& pending, const std::string& username);
-bool handleRead(int sock, std::string& pending, const std::string& username);
-bool handleList(int sock, const std::string& username);
-bool handleDel(int sock, std::string& pending, const std::string& username);
+// box = the folder the command works on: "received" or "sent"
+bool handleRead(int sock, std::string& pending, const std::string& username,
+                const std::string& box);
+bool handleList(int sock, const std::string& username, const std::string& box);
+bool handleDel(int sock, std::string& pending, const std::string& username,
+               const std::string& box);
 Command parseCommand(const std::string& line);
 bool handleCommand(int sock, const std::string& clientIp,
                    const std::string& line, std::string& pending,
@@ -380,7 +394,8 @@ bool isValidMessageNumber(const std::string& text, int& valueOut) {
 /// STORAGE
 ///
 /// Layout:
-///   <spool>/<user>/received/<subject>-<id>.txt
+///   <spool>/<user>/received/<subject>-<id>.txt   mails the user got
+///   <spool>/<user>/sent/<subject>-<id>.txt       copies of the sent mails
 ///
 /// <id> is a running number per mailbox (1, 2, 3, ...). The next message gets
 /// the highest existing id + 1, so it also continues correctly after a
@@ -507,26 +522,33 @@ bool writeNewMessage(const std::string& dir, const std::string& subjectPart,
 // the sender. All or nothing: if the second write fails, the first is removed.
 bool storeMessage(const std::string& sender, const std::string& receiver,
                   const std::string& subject, const std::string& body) {
-  std::string content = FLAG_UNREAD + sender + "\n" + receiver + "\n" +
-                        subject + "\n" + body;
+  const std::string message =
+      sender + "\n" + receiver + "\n" + subject + "\n" + body;
+  const std::string subjectPart = sanitizeForFilename(subject);
 
   // exclusive: creating the folders, picking the id and creating the file
   // must not overlap with another SEND/DEL, and no LIST/READ may see a half
   // written file. unique_lock unlocks automatically when the function returns.
   std::unique_lock<std::shared_mutex> lock(mailboxMutex);
 
-  std::string receivedDir;
-  if (!ensureMailbox(receiver, "received", receivedDir)) {
+  std::string receivedDir, sentDir;
+  if (!ensureMailbox(receiver, "received", receivedDir) ||
+      !ensureMailbox(sender, "sent", sentDir)) {
     return false;
   }
 
-  std::string receivedPath;
-  if (!writeNewMessage(receivedDir, sanitizeForFilename(subject), content,
+  std::string receivedPath, sentPath;
+  if (!writeNewMessage(receivedDir, subjectPart, FLAG_UNREAD + message,
                        receivedPath)) {
     return false;
   }
+  // the own mail is never new for the sender
+  if (!writeNewMessage(sentDir, subjectPart, FLAG_READ + message, sentPath)) {
+    remove(receivedPath.c_str());
+    return false;
+  }
 
-  printf("Stored message: %s.", receivedPath.c_str());
+  printf("Stored message: %s and %s\n", receivedPath.c_str(), sentPath.c_str());
   return true;
 }
 
@@ -781,11 +803,12 @@ bool handleSend(int sock, std::string& pending, const std::string& username) {
   return sendLine(sock, "OK");
 }
 
-// READ\n<message number>\n
+// READ\n<message number>\n  or  READ SENT\n<message number>\n
 // Sets the read flag of the message, so LIST does not show it as new any more.
 // Answer: OK\n<sender>\n<receiver>\n<subject>\n<body lines>\n.\n  or  ERR <reason>\n
 // Returns false if the connection is gone (then there is nobody to answer).
-bool handleRead(int sock, std::string& pending, const std::string& username) {
+bool handleRead(int sock, std::string& pending, const std::string& username,
+                const std::string& box) {
   std::string numberText, content;
 
   // ALWAYS read the number, even if nobody is logged in.
@@ -809,13 +832,13 @@ bool handleRead(int sock, std::string& pending, const std::string& username) {
   std::string error;
   {
     std::unique_lock<std::shared_mutex> lock(mailboxMutex);
-    if (!listMessages(username, "received", files)) {
+    if (!listMessages(username, box, files)) {
       error = "could not read mailbox";
     } else if (static_cast<size_t>(number) > files.size()) {
       error = "no such message";
     } else {
       std::string path =
-          spoolDirectory + "/" + username + "/received/" + files[number - 1];
+          spoolDirectory + "/" + username + "/" + box + "/" + files[number - 1];
       bool isRead = false;
       if (!loadMessage(path, content, isRead)) {
         error = "could not read message";
@@ -837,11 +860,11 @@ bool handleRead(int sock, std::string& pending, const std::string& username) {
   return sendAll(sock, "OK\n" + content + ".\n");
 }
 
-// LIST\n
+// LIST\n  or  LIST SENT\n
 // Answer: <count>\n<subject 1>\n...<subject count>\n  or  ERR <reason>\n
 // Subjects of unread messages end with " *new*".
 // Returns false if the connection is gone (then there is nobody to answer).
-bool handleList(int sock, const std::string& username) {
+bool handleList(int sock, const std::string& username, const std::string& box) {
   std::vector<std::string> files;
   if (username.empty()) {
     return sendError(sock, "LIST", "not logged in");
@@ -851,13 +874,13 @@ bool handleList(int sock, const std::string& username) {
   std::string answer;
   {
     std::shared_lock<std::shared_mutex> lock(mailboxMutex);
-    listed = listMessages(username, "received", files);
+    listed = listMessages(username, box, files);
     if (listed) {
       answer = std::to_string(files.size()) + "\n";
       for (const std::string& file : files) {
         bool isRead = false;
         answer += readSubject(
-            spoolDirectory + "/" + username + "/received/" + file, isRead);
+            spoolDirectory + "/" + username + "/" + box + "/" + file, isRead);
         answer += isRead ? "\n" : " *new*\n";
       }
     }
@@ -868,11 +891,13 @@ bool handleList(int sock, const std::string& username) {
   return sendAll(sock, answer);
 }
 
-// DEL\n<message number>\n
+// DEL\n<message number>\n  or  DEL SENT\n<message number>\n
 // Answer: OK\n  or  ERR\n
-// Deletes from the inbox only, the copy in the sender's sent folder stays.
+// Deletes only the file in the own folder: the copy of the other user (sender or
+// receiver) stays.
 // Returns false if the connection is gone (then there is nobody to answer).
-bool handleDel(int sock, std::string& pending, const std::string& username) {
+bool handleDel(int sock, std::string& pending, const std::string& username,
+               const std::string& box) {
   std::string numberText;
 
   // ALWAYS read the number, even if nobody is logged in.
@@ -895,13 +920,13 @@ bool handleDel(int sock, std::string& pending, const std::string& username) {
   std::string error;
   {
     std::unique_lock<std::shared_mutex> lock(mailboxMutex);
-    if (!listMessages(username, "received", files)) {
+    if (!listMessages(username, box, files)) {
       error = "could not read mailbox";
     } else if (static_cast<size_t>(number) > files.size()) {
       error = "no such message";
     } else {
       std::string path =
-          spoolDirectory + "/" + username + "/received/" + files[number - 1];
+          spoolDirectory + "/" + username + "/" + box + "/" + files[number - 1];
       if (remove(path.c_str()) != 0) {
         fprintf(stderr, "Cannot delete '%s': %s\n", path.c_str(),
                 strerror(errno));
@@ -922,6 +947,9 @@ Command parseCommand(const std::string& line) {
   if (line == "READ") return Command::READ;
   if (line == "LIST") return Command::LIST;
   if (line == "DEL") return Command::DEL;
+  if (line == "READ SENT") return Command::READ_SENT;
+  if (line == "LIST SENT") return Command::LIST_SENT;
+  if (line == "DEL SENT") return Command::DEL_SENT;
   if (line == "QUIT") return Command::QUIT;
   return Command::UNKNOWN;
 }
@@ -937,11 +965,17 @@ bool handleCommand(int sock, const std::string& clientIp,
     case Command::SEND:
       return handleSend(sock, pending, username);
     case Command::READ:
-      return handleRead(sock, pending, username);
+      return handleRead(sock, pending, username, "received");
     case Command::LIST:
-      return handleList(sock, username);
+      return handleList(sock, username, "received");
     case Command::DEL:
-      return handleDel(sock, pending, username);
+      return handleDel(sock, pending, username, "received");
+    case Command::READ_SENT:
+      return handleRead(sock, pending, username, "sent");
+    case Command::LIST_SENT:
+      return handleList(sock, username, "sent");
+    case Command::DEL_SENT:
+      return handleDel(sock, pending, username, "sent");
     case Command::QUIT:
       return false; // the server does not respond to QUIT
     case Command::UNKNOWN:

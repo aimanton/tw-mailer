@@ -7,12 +7,14 @@
 #include <string>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <termios.h>
 #include <unistd.h>
 
 // HELPERS
 bool sendLine(int sock, const std::string& text);
 bool isValidUsername(const std::string& name);
 bool askUsername(const std::string& prompt, std::string& out);
+bool askPassword(std::string& out);
 bool askSubject(std::string& out);
 
 enum ReadResult { LINE_OK, LINE_CLOSED, LINE_ERROR };
@@ -23,17 +25,20 @@ bool isValidMessageNumber(const std::string& number);
 bool askMessageNumber(std::string& out);
 bool handleRead(int sock, std::string& pending);
 // HANDLERS
+bool handleLogin(int sock, std::string& pending);
 bool handleSend(int sock);
 bool handleList(int sock, std::string& pending);
 bool handleDel(int sock, std::string& pending);
 
 constexpr int BUF = 1024;
 
-enum Commands { SEND, LIST, READ, DEL, QUIT };
+enum Commands { LOGIN, SEND, LIST, READ, DEL, QUIT };
 
 std::string commandToString(Commands command);
 std::string commandToString(Commands command) {
   switch (command) {
+  case LOGIN:
+    return "LOGIN";
   case SEND:
     return "SEND";
   case LIST:
@@ -123,6 +128,12 @@ int main(int argc, char** argv) {
   }
 
   std::string pending;
+  // nothing works without a login, so ask for it right away
+  if (!handleLogin(create_socket, pending)) {
+    close(create_socket);
+    return EXIT_FAILURE;
+  }
+
   do {
     printf(">> ");
     if (fgets(buffer, BUF - 1, stdin) != nullptr) {
@@ -211,6 +222,29 @@ bool askUsername(const std::string& prompt, std::string& out) {
   }
 }
 
+// Reads the password without showing it in the terminal.
+bool askPassword(std::string& out) {
+  std::cout << "Password: " << std::flush;
+
+  // https://man7.org/linux/man-pages/man3/termios.3.html
+  // fails if stdin is no terminal (e.g. a pipe): then there is no echo anyway
+  termios oldSettings{};
+  bool isTerminal = tcgetattr(STDIN_FILENO, &oldSettings) == 0;
+  if (isTerminal) {
+    termios noEcho = oldSettings;
+    noEcho.c_lflag &= ~ECHO;
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &noEcho);
+  }
+
+  bool ok = static_cast<bool>(std::getline(std::cin, out));
+
+  if (isTerminal) {
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &oldSettings);
+  }
+  std::cout << "\n"; // the newline typed by the user was not shown either
+  return ok;
+}
+
 bool askSubject(std::string& out) {
   while (true) {
     std::cout << "Subject: " << std::flush;
@@ -222,12 +256,32 @@ bool askSubject(std::string& out) {
   }
 }
 
+// Asks for username and password until the server accepts them.
+// Returns false if the connection or the input is gone.
+bool handleLogin(int sock, std::string& pending) {
+  std::string username, password, line;
+
+  while (true) {
+    if (!askUsername("Username: ", username) || !askPassword(password))
+      return false;
+    if (!sendLine(sock, commandToString(LOGIN)) || !sendLine(sock, username) ||
+        !sendLine(sock, password))
+      return false;
+
+    if (readLine(sock, pending, line) != LINE_OK) {
+      std::cerr << "Server closed the connection or recv failed\n";
+      return false;
+    }
+    std::cout << "<< " << line << "\n";
+    if (line == "OK")
+      return true;
+  }
+}
+
 bool handleSend(int sock) {
-  std::string sender, receiver, subject, bodyLine;
+  std::string receiver, subject, bodyLine;
 
   if (!sendLine(sock, commandToString(SEND)))
-    return false;
-  if (!askUsername("Sender: ", sender) || !sendLine(sock, sender))
     return false;
   if (!askUsername("Receiver: ", receiver) || !sendLine(sock, receiver))
     return false;
@@ -311,11 +365,9 @@ bool askMessageNumber(std::string& out) {
 }
 
 bool handleRead(int sock, std::string& pending) {
-  std::string username, messageNumber, line;
+  std::string messageNumber, line;
 
   if (!sendLine(sock, commandToString(READ)))
-    return false;
-  if (!askUsername("Username: ", username) || !sendLine(sock, username))
     return false;
   if (!askMessageNumber(messageNumber) || !sendLine(sock, messageNumber))
     return false;
@@ -346,11 +398,9 @@ bool handleRead(int sock, std::string& pending) {
 }
 
 bool handleList(int sock, std::string& pending) {
-  std::string username, line;
+  std::string line;
 
   if (!sendLine(sock, commandToString(LIST)))
-    return false;
-  if (!askUsername("Username: ", username) || !sendLine(sock, username))
     return false;
 
   // first line of the answer: number of subjects that follow
@@ -377,11 +427,9 @@ bool handleList(int sock, std::string& pending) {
 }
 
 bool handleDel(int sock, std::string& pending) {
-  std::string username, messageNumber, line;
+  std::string messageNumber, line;
 
   if (!sendLine(sock, commandToString(DEL)))
-    return false;
-  if (!askUsername("Username: ", username) || !sendLine(sock, username))
     return false;
   if (!askMessageNumber(messageNumber) || !sendLine(sock, messageNumber))
     return false;

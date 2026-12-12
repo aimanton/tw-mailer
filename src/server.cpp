@@ -1,3 +1,6 @@
+#include "blacklist.h"
+#include "ldapauth.h"
+
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
@@ -51,7 +54,7 @@ std::shared_mutex mailboxMutex;
 enum ReadResult { LINE_OK, LINE_CLOSED, LINE_ERROR };
 
 // all commands of the protocol; UNKNOWN = the line is none of them
-enum class Command { SEND, READ, LIST, DEL, QUIT, UNKNOWN };
+enum class Command { LOGIN, SEND, READ, LIST, DEL, QUIT, UNKNOWN };
 
 ///////////////////////////////////////////////////////////////////////////////
 /// SOCKET HELPERS
@@ -82,14 +85,24 @@ std::string readSubject(const std::string& path);
 
 /// COMMAND HANDLERS
 bool sendError(int sock, const char* command, const std::string& reason);
-bool handleSend(int sock, std::string& pending);
-bool handleRead(int sock, std::string& pending);
-bool handleList(int sock, std::string& pending);
-bool handleDel(int sock, std::string& pending);
+// username = the user who is logged in on this connection, empty = nobody.
+// It is set by handleLogin only, the other handlers never take a name from the
+// client: otherwise everybody could read or send mails as somebody else.
+bool rejectBlacklisted(int sock, int secondsLeft);
+bool rejectFailedLogin(int sock, const std::string& clientIp,
+                       const std::string& reason);
+bool handleLogin(int sock, const std::string& clientIp, std::string& pending,
+                 std::string& username);
+bool handleSend(int sock, std::string& pending, const std::string& username);
+bool handleRead(int sock, std::string& pending, const std::string& username);
+bool handleList(int sock, const std::string& username);
+bool handleDel(int sock, std::string& pending, const std::string& username);
 Command parseCommand(const std::string& line);
-bool handleCommand(int sock, const std::string& line, std::string& pending);
+bool handleCommand(int sock, const std::string& clientIp,
+                   const std::string& line, std::string& pending,
+                   std::string& username);
 
-void clientCommunication(int sock);
+void clientCommunication(int sock, std::string clientIp);
 void signalHandler(int sig);
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -121,6 +134,19 @@ int main(int argc, char* argv[]) {
 
   // spool directory: used later to build the paths of the stored messages
   spoolDirectory = argv[2];
+
+  // the blacklist is stored in the spool folder. No conflict with a mailbox:
+  // usernames can not contain a '.'
+  if (!ensureDir(spoolDirectory)) {
+    return EXIT_FAILURE;
+  }
+  blacklistInit(spoolDirectory + "/blacklist.txt");
+
+  // must happen before the first client thread is started
+  if (!ldapInit()) {
+    fprintf(stderr, "LDAP options can not be set\n");
+    return EXIT_FAILURE;
+  }
 
   ////////////////////////////////////////////////////////////////////////////
   // SIGNAL HANDLER
@@ -218,9 +244,12 @@ int main(int argc, char* argv[]) {
            ntohs(cliaddress.sin_port));
 
     // one thread per client; the socket is passed BY VALUE.
+    // std::string(clientIp): the thread needs its own copy, the char array is
+    // gone in the next loop iteration.
     // detach: the thread cleans up by itself when the client is done.
     try {
-      std::thread(clientCommunication, clientSocket).detach();
+      std::thread(clientCommunication, clientSocket, std::string(clientIp))
+          .detach();
     } catch (const std::system_error& e) {
       fprintf(stderr, "Cannot create thread: %s\n", e.what());
       close(clientSocket);
@@ -591,13 +620,83 @@ bool sendError(int sock, const char* command, const std::string& reason) {
   return sendLine(sock, "ERR " + reason);
 }
 
-// SEND\n<sender>\n<receiver>\n<subject>\n<body lines>\n.\n
-// Returns false if the connection is gone (then there is nobody to answer).
-bool handleSend(int sock, std::string& pending) {
-  std::string sender, receiver, subject, body, line;
+// Answers a login of a blacklisted IP.
+bool rejectBlacklisted(int sock, int secondsLeft) {
+  return sendError(sock, "LOGIN",
+                   "IP is blacklisted, try again in " +
+                       std::to_string(secondsLeft) + " seconds");
+}
 
-  if (readLine(sock, pending, sender) != LINE_OK ||
-      readLine(sock, pending, receiver) != LINE_OK ||
+// Counts the failed login and tells the client how many attempts are left.
+bool rejectFailedLogin(int sock, const std::string& clientIp,
+                       const std::string& reason) {
+  int attemptsLeft = loginFailed(clientIp);
+  if (attemptsLeft == 0) {
+    return sendError(sock, "LOGIN",
+                     reason + ", IP is now blacklisted for " +
+                         std::to_string(BLACKLIST_SECONDS) + " seconds");
+  }
+  return sendError(sock, "LOGIN",
+                   reason + ", attempts left: " + std::to_string(attemptsLeft));
+}
+
+// LOGIN\n<username>\n<password>\n
+// Answer: OK\n  or  ERR <reason>\n
+// Sets 'username' if the LDAP server accepts the credentials.
+// Returns false if the connection is gone (then there is nobody to answer).
+bool handleLogin(int sock, const std::string& clientIp, std::string& pending,
+                 std::string& username) {
+  std::string name, password;
+
+  // ALWAYS read both lines, even if the first one turns out to be invalid.
+  // Otherwise the password would be interpreted as a command (and logged).
+  if (readLine(sock, pending, name) != LINE_OK ||
+      readLine(sock, pending, password) != LINE_OK) {
+    return false;
+  }
+
+  if (!username.empty()) {
+    return sendError(sock, "LOGIN", "already logged in");
+  }
+  int secondsLeft = blacklistSecondsLeft(clientIp);
+  if (secondsLeft > 0) {
+    return rejectBlacklisted(sock, secondsLeft);
+  }
+  if (!isValidUsername(name)) {
+    return rejectFailedLogin(sock, clientIp, "invalid username");
+  }
+
+  LoginResult result = ldapLogin(name, password);
+
+  // check again: the IP may have been blacklisted by another connection while
+  // LDAP was working. Otherwise many parallel connections could try more than
+  // 3 passwords.
+  secondsLeft = blacklistSecondsLeft(clientIp);
+  if (secondsLeft > 0) {
+    return rejectBlacklisted(sock, secondsLeft);
+  }
+
+  switch (result) {
+    case LoginResult::OK:
+      loginSucceeded(clientIp);
+      username = name;
+      printf("User logged in: %s\n", username.c_str());
+      return sendLine(sock, "OK");
+    case LoginResult::WRONG_CREDENTIALS:
+      return rejectFailedLogin(sock, clientIp, "wrong username or password");
+    case LoginResult::UNAVAILABLE: // not the client's fault: does not count
+      break;
+  }
+  return sendError(sock, "LOGIN", "LDAP server not available");
+}
+
+// SEND\n<receiver>\n<subject>\n<body lines>\n.\n
+// The sender is always the logged in user.
+// Returns false if the connection is gone (then there is nobody to answer).
+bool handleSend(int sock, std::string& pending, const std::string& username) {
+  std::string receiver, subject, body, line;
+
+  if (readLine(sock, pending, receiver) != LINE_OK ||
       readLine(sock, pending, subject) != LINE_OK) {
     return false;
   }
@@ -614,8 +713,8 @@ bool handleSend(int sock, std::string& pending) {
     body += line + "\n";
   }
 
-  if (!isValidUsername(sender)) {
-    return sendError(sock, "SEND", "invalid sender username");
+  if (username.empty()) {
+    return sendError(sock, "SEND", "not logged in");
   }
   if (!isValidUsername(receiver)) {
     return sendError(sock, "SEND", "invalid receiver username");
@@ -623,29 +722,28 @@ bool handleSend(int sock, std::string& pending) {
   if (!isValidSubject(subject)) {
     return sendError(sock, "SEND", "invalid subject (1-80 characters)");
   }
-  if (!storeMessage(sender, receiver, subject, body)) {
+  if (!storeMessage(username, receiver, subject, body)) {
     return sendError(sock, "SEND", "could not store message");
   }
   return sendLine(sock, "OK");
 }
 
-// READ\n<username>\n<message number>\n
+// READ\n<message number>\n
 // Answer: OK\n<sender>\n<receiver>\n<subject>\n<body lines>\n.\n  or  ERR <reason>\n
 // Returns false if the connection is gone (then there is nobody to answer).
-bool handleRead(int sock, std::string& pending) {
-  std::string username, numberText, content;
+bool handleRead(int sock, std::string& pending, const std::string& username) {
+  std::string numberText, content;
 
-  // ALWAYS read both lines, even if the first one turns out to be invalid.
-  // Otherwise the second line would be interpreted as a command.
-  if (readLine(sock, pending, username) != LINE_OK ||
-      readLine(sock, pending, numberText) != LINE_OK) {
+  // ALWAYS read the number, even if nobody is logged in.
+  // Otherwise it would be interpreted as a command.
+  if (readLine(sock, pending, numberText) != LINE_OK) {
     return false;
   }
 
   int number = 0;
   std::vector<std::string> files;
-  if (!isValidUsername(username)) {
-    return sendError(sock, "READ", "invalid username");
+  if (username.empty()) {
+    return sendError(sock, "READ", "not logged in");
   }
   if (!isValidMessageNumber(numberText, number)) {
     return sendError(sock, "READ", "invalid message number");
@@ -678,19 +776,13 @@ bool handleRead(int sock, std::string& pending) {
   return sendAll(sock, "OK\n" + content + ".\n");
 }
 
-// LIST\n<username>\n
-// Answer: <count>\n<subject 1>\n...<subject count>\n
-// Count is 0 for an unknown user, an invalid name or a storage error.
+// LIST\n
+// Answer: <count>\n<subject 1>\n...<subject count>\n  or  ERR <reason>\n
 // Returns false if the connection is gone (then there is nobody to answer).
-bool handleList(int sock, std::string& pending) {
-  std::string username;
-  if (readLine(sock, pending, username) != LINE_OK) {
-    return false;
-  }
-
+bool handleList(int sock, const std::string& username) {
   std::vector<std::string> files;
-  if (!isValidUsername(username)) {
-    return sendError(sock, "LIST", "invalid username");
+  if (username.empty()) {
+    return sendError(sock, "LIST", "not logged in");
   }
 
   bool listed;
@@ -713,24 +805,23 @@ bool handleList(int sock, std::string& pending) {
   return sendAll(sock, answer);
 }
 
-// DEL\n<username>\n<message number>\n
+// DEL\n<message number>\n
 // Answer: OK\n  or  ERR\n
 // Deletes from the inbox only, the copy in the sender's sent folder stays.
 // Returns false if the connection is gone (then there is nobody to answer).
-bool handleDel(int sock, std::string& pending) {
-  std::string username, numberText;
+bool handleDel(int sock, std::string& pending, const std::string& username) {
+  std::string numberText;
 
-  // ALWAYS read both lines, even if the first one turns out to be invalid.
-  // Otherwise the second line would be interpreted as a command.
-  if (readLine(sock, pending, username) != LINE_OK ||
-      readLine(sock, pending, numberText) != LINE_OK) {
+  // ALWAYS read the number, even if nobody is logged in.
+  // Otherwise it would be interpreted as a command.
+  if (readLine(sock, pending, numberText) != LINE_OK) {
     return false;
   }
 
   int number = 0;
   std::vector<std::string> files;
-  if (!isValidUsername(username)) {
-    return sendError(sock, "DEL", "invalid username");
+  if (username.empty()) {
+    return sendError(sock, "DEL", "not logged in");
   }
   if (!isValidMessageNumber(numberText, number)) {
     return sendError(sock, "DEL", "invalid message number");
@@ -763,6 +854,7 @@ bool handleDel(int sock, std::string& pending) {
 
 // Maps the command line typed by the client to its enum value.
 Command parseCommand(const std::string& line) {
+  if (line == "LOGIN") return Command::LOGIN;
   if (line == "SEND") return Command::SEND;
   if (line == "READ") return Command::READ;
   if (line == "LIST") return Command::LIST;
@@ -773,16 +865,20 @@ Command parseCommand(const std::string& line) {
 
 // Checks which command 'line' is and calls the matching handler.
 // Returns false if the connection has to be closed (QUIT or connection gone).
-bool handleCommand(int sock, const std::string& line, std::string& pending) {
+bool handleCommand(int sock, const std::string& clientIp,
+                   const std::string& line, std::string& pending,
+                   std::string& username) {
   switch (parseCommand(line)) {
+    case Command::LOGIN:
+      return handleLogin(sock, clientIp, pending, username);
     case Command::SEND:
-      return handleSend(sock, pending);
+      return handleSend(sock, pending, username);
     case Command::READ:
-      return handleRead(sock, pending);
+      return handleRead(sock, pending, username);
     case Command::LIST:
-      return handleList(sock, pending);
+      return handleList(sock, username);
     case Command::DEL:
-      return handleDel(sock, pending);
+      return handleDel(sock, pending, username);
     case Command::QUIT:
       return false; // the server does not respond to QUIT
     case Command::UNKNOWN:
@@ -792,15 +888,17 @@ bool handleCommand(int sock, const std::string& line, std::string& pending) {
 }
 
 // Runs in its own thread, one per connected client. Owns 'sock' and closes it.
-void clientCommunication(int sock) {
+void clientCommunication(int sock, std::string clientIp) {
   char buffer[BUF];
   // bytes received but not processed yet (belongs to this connection only)
   std::string pending;
   std::string line;
+  // user logged in on this connection, empty until LOGIN succeeds
+  std::string username;
 
   ////////////////////////////////////////////////////////////////////////////
   // SEND welcome message
-  strcpy(buffer, "Welcome to myserver!\r\nPlease enter your commands...\r\n");
+  strcpy(buffer, "Welcome to myserver!\r\nPlease log in...\r\n");
   if (send(sock, buffer, strlen(buffer), 0) == -1) {
     perror("send failed");
     close(sock);
@@ -821,7 +919,7 @@ void clientCommunication(int sock) {
 
     printf("Command received: %s\n", line.c_str()); // ignore error
 
-    if (!handleCommand(sock, line, pending)) {
+    if (!handleCommand(sock, clientIp, line, pending, username)) {
       break;
     }
   }

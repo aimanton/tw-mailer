@@ -30,6 +30,10 @@ constexpr size_t MAX_LINE = 8192;
 constexpr size_t MAX_USERNAME = 8;
 constexpr size_t MAX_SUBJECT = 80;
 
+// first line of every stored message: has the receiver opened it with READ?
+const std::string FLAG_UNREAD = "read=false\n";
+const std::string FLAG_READ = "read=true\n";
+
 ///////////////////////////////////////////////////////////////////////////////
 
 // volatile sig_atomic_t: the only type that is safe to write in a signal
@@ -42,9 +46,10 @@ int new_socket = -1;
 std::string spoolDirectory;
 
 // protects the mail spool:
-//   SEND, DEL  -> exclusive lock (std::unique_lock): only this one thread
-//   LIST, READ -> shared lock (std::shared_lock): many readers at once,
-//                 but never while a SEND or DEL is running
+//   SEND, DEL, READ -> exclusive lock (std::unique_lock): only this one thread
+//                      (READ also writes: it sets the read flag)
+//   LIST            -> shared lock (std::shared_lock): many readers at once,
+//                      but never while one of the others is running
 // Only file work happens under the lock, never sending to the client: a slow
 // client must not block all other threads.
 std::shared_mutex mailboxMutex;
@@ -81,7 +86,9 @@ bool storeMessage(const std::string& sender, const std::string& receiver,
 bool listMessages(const std::string& user, const std::string& box,
                   std::vector<std::string>& files);
 bool readFile(const std::string& path, std::string& content);
-std::string readSubject(const std::string& path);
+bool loadMessage(const std::string& path, std::string& message, bool& isRead);
+bool markAsRead(const std::string& path, const std::string& message);
+std::string readSubject(const std::string& path, bool& isRead);
 
 /// COMMAND HANDLERS
 bool sendError(int sock, const char* command, const std::string& reason);
@@ -379,7 +386,8 @@ bool isValidMessageNumber(const std::string& text, int& valueOut) {
 /// the highest existing id + 1, so it also continues correctly after a
 /// server restart.
 ///
-/// File content (the message as defined in the protocol):
+/// File content (the read flag + the message as defined in the protocol):
+///   read=false\n  or  read=true\n
 ///   <sender>\n
 ///   <receiver>\n
 ///   <subject>\n
@@ -499,7 +507,8 @@ bool writeNewMessage(const std::string& dir, const std::string& subjectPart,
 // the sender. All or nothing: if the second write fails, the first is removed.
 bool storeMessage(const std::string& sender, const std::string& receiver,
                   const std::string& subject, const std::string& body) {
-  std::string content = sender + "\n" + receiver + "\n" + subject + "\n" + body;
+  std::string content = FLAG_UNREAD + sender + "\n" + receiver + "\n" +
+                        subject + "\n" + body;
 
   // exclusive: creating the folders, picking the id and creating the file
   // must not overlap with another SEND/DEL, and no LIST/READ may see a half
@@ -587,13 +596,57 @@ bool readFile(const std::string& path, std::string& content) {
   return ok;
 }
 
-// Returns the subject of a stored message (3rd line of the file). A damaged
-// message still gets a line in LIST, otherwise the numbers would not match
-// the ones READ and DEL use.
-std::string readSubject(const std::string& path) {
+// Reads a stored message. 'message' is the content WITHOUT the flag line, so
+// the flag is never sent to the client.
+// Messages from before the flag existed have no flag line and count as unread.
+// (No mix-up possible: they start with the sender, which can not contain '=')
+bool loadMessage(const std::string& path, std::string& message, bool& isRead) {
+  if (!readFile(path, message)) {
+    return false;
+  }
+  isRead = message.compare(0, FLAG_READ.size(), FLAG_READ) == 0;
+  if (isRead) {
+    message.erase(0, FLAG_READ.size());
+  } else if (message.compare(0, FLAG_UNREAD.size(), FLAG_UNREAD) == 0) {
+    message.erase(0, FLAG_UNREAD.size());
+  }
+  return true;
+}
+
+// Stores the message again with read=true. Writes a temporary file first and
+// then replaces the original: if writing fails, the mail is not lost.
+// listMessages ignores the temporary file, because it does not end with .txt.
+// Must be called while mailboxMutex is locked exclusively.
+bool markAsRead(const std::string& path, const std::string& message) {
+  const std::string tempPath = path + ".tmp";
+  const std::string content = FLAG_READ + message;
+
+  FILE* file = fopen(tempPath.c_str(), "wb");
+  if (file == nullptr) {
+    fprintf(stderr, "Cannot create '%s': %s\n", tempPath.c_str(),
+            strerror(errno));
+    return false;
+  }
+  bool ok = fwrite(content.data(), 1, content.size(), file) == content.size();
+  if (fclose(file) != 0) {
+    ok = false;
+  }
+  if (!ok || rename(tempPath.c_str(), path.c_str()) != 0) {
+    fprintf(stderr, "Cannot set the read flag of '%s'\n", path.c_str());
+    remove(tempPath.c_str());
+    return false;
+  }
+  return true;
+}
+
+// Returns the subject of a stored message (3rd line of the message) and whether
+// it was read. A damaged message still gets a line in LIST, otherwise the
+// numbers would not match the ones READ and DEL use.
+std::string readSubject(const std::string& path, bool& isRead) {
   const std::string unreadable = "(unreadable message)";
   std::string content;
-  if (!readFile(path, content)) {
+  isRead = false;
+  if (!loadMessage(path, content, isRead)) {
     return unreadable;
   }
 
@@ -729,6 +782,7 @@ bool handleSend(int sock, std::string& pending, const std::string& username) {
 }
 
 // READ\n<message number>\n
+// Sets the read flag of the message, so LIST does not show it as new any more.
 // Answer: OK\n<sender>\n<receiver>\n<subject>\n<body lines>\n.\n  or  ERR <reason>\n
 // Returns false if the connection is gone (then there is nobody to answer).
 bool handleRead(int sock, std::string& pending, const std::string& username) {
@@ -750,18 +804,25 @@ bool handleRead(int sock, std::string& pending, const std::string& username) {
   }
 
   // listing and reading must happen under ONE lock, otherwise a DEL in
-  // between could shift the numbers or remove the file
+  // between could shift the numbers or remove the file.
+  // exclusive, because the read flag is written
   std::string error;
   {
-    std::shared_lock<std::shared_mutex> lock(mailboxMutex);
+    std::unique_lock<std::shared_mutex> lock(mailboxMutex);
     if (!listMessages(username, "received", files)) {
       error = "could not read mailbox";
     } else if (static_cast<size_t>(number) > files.size()) {
       error = "no such message";
-    } else if (!readFile(spoolDirectory + "/" + username + "/received/" +
-                             files[number - 1],
-                         content)) {
-      error = "could not read message";
+    } else {
+      std::string path =
+          spoolDirectory + "/" + username + "/received/" + files[number - 1];
+      bool isRead = false;
+      if (!loadMessage(path, content, isRead)) {
+        error = "could not read message";
+      } else if (!isRead) {
+        // if this fails the mail just stays new, the user still gets it
+        markAsRead(path, content);
+      }
     }
   } // lock released here, before answering the client
   if (!error.empty()) {
@@ -778,6 +839,7 @@ bool handleRead(int sock, std::string& pending, const std::string& username) {
 
 // LIST\n
 // Answer: <count>\n<subject 1>\n...<subject count>\n  or  ERR <reason>\n
+// Subjects of unread messages end with " *new*".
 // Returns false if the connection is gone (then there is nobody to answer).
 bool handleList(int sock, const std::string& username) {
   std::vector<std::string> files;
@@ -793,9 +855,10 @@ bool handleList(int sock, const std::string& username) {
     if (listed) {
       answer = std::to_string(files.size()) + "\n";
       for (const std::string& file : files) {
-        answer +=
-            readSubject(spoolDirectory + "/" + username + "/received/" + file) +
-            "\n";
+        bool isRead = false;
+        answer += readSubject(
+            spoolDirectory + "/" + username + "/received/" + file, isRead);
+        answer += isRead ? "\n" : " *new*\n";
       }
     }
   } // lock released here, before answering the client

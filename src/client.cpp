@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <netinet/in.h>
 #include <string>
@@ -29,10 +30,13 @@ bool handleLogin(int sock, std::string& pending);
 bool handleSend(int sock);
 bool handleList(int sock, std::string& pending);
 bool handleDel(int sock, std::string& pending);
+void handleHelp();
 
 constexpr int BUF = 1024;
 
-enum Commands { LOGIN, SEND, LIST, READ, DEL, QUIT };
+enum Commands { LOGIN, SEND, LIST, READ, DEL, HELP, QUIT };
+// all values of the enum, to iterate over them
+constexpr Commands ALL_COMMANDS[] = {LOGIN, SEND, LIST, READ, DEL, HELP, QUIT};
 
 std::string commandToString(Commands command);
 std::string commandToString(Commands command) {
@@ -47,8 +51,32 @@ std::string commandToString(Commands command) {
     return "READ";
   case DEL:
     return "DEL";
+  case HELP:
+    return "HELP";
   case QUIT:
     return "QUIT";
+  }
+  return "";
+}
+
+// short explanation of the command, shown by HELP
+std::string commandDescription(Commands command);
+std::string commandDescription(Commands command) {
+  switch (command) {
+  case LOGIN:
+    return "log in: username, password";
+  case SEND:
+    return "write a mail: receiver, subject, message";
+  case LIST:
+    return "show all received mails: number, subject";
+  case READ:
+    return "show one mail: number from LIST";
+  case DEL:
+    return "delete one mail: number from LIST";
+  case HELP:
+    return "show this overview";
+  case QUIT:
+    return "log out, close the client";
   }
   return "";
 }
@@ -133,6 +161,7 @@ int main(int argc, char** argv) {
     close(create_socket);
     return EXIT_FAILURE;
   }
+  std::cout << "For command info type HELP\n";
 
   do {
     printf(">> ");
@@ -162,11 +191,13 @@ int main(int argc, char** argv) {
       } else if (command == commandToString(DEL)) {
         if (!handleDel(create_socket, pending))
           break;
+      } else if (command == commandToString(HELP)) {
+        handleHelp();
       } else if (command == commandToString(QUIT)) {
         sendLine(create_socket, command);
         isQuit = 1;
       } else {
-        std::cerr << "Unknown command\n";
+        std::cerr << "Unknown command, type HELP for a list of all commands\n";
       }
     }
   } while (!isQuit);
@@ -440,4 +471,15 @@ bool handleDel(int sock, std::string& pending) {
   }
   std::cout << "<< " << line << "\n"; // OK or ERR: the session goes on
   return true;
+}
+
+// Shows all commands. Needs no server: the client knows its own commands.
+void handleHelp() {
+  std::cout << "Available commands:\n";
+  for (Commands command : ALL_COMMANDS) {
+    if (command == LOGIN)
+      continue; // happens automatically after connecting
+    std::cout << "  " << std::left << std::setw(6) << commandToString(command)
+              << commandDescription(command) << "\n";
+  }
 }
